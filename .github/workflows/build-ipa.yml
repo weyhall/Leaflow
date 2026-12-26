@@ -164,11 +164,12 @@ jobs:
           cd "$HOME/.local/legado-toolchain/src/openjdk-mobile"
           if [ ! -x build/macosx-x86_64-server-release/jdk/bin/jlink ]; then
             PATH="$HOME/.local/legado-toolchain/tools/bin:$PATH" \
+              # 注意：macOS 上不能加 --enable-headless-only（configure 直接报错），
+              # 文档里的该参数已去掉；Host JDK 只用来跑 jmod/jlink，全量构建无妨。
               bash configure \
                 --with-conf-name=macosx-x86_64-server-release \
                 --with-boot-jdk="$HOME/.local/legado-toolchain/jdk26/Contents/Home" \
-                --disable-warnings-as-errors \
-                --enable-headless-only
+                --disable-warnings-as-errors
             PATH="$HOME/.local/legado-toolchain/tools/bin:$PATH" \
               make CONF=macosx-x86_64-server-release JOBS="$(sysctl -n hw.ncpu)" jdk-image
           fi
