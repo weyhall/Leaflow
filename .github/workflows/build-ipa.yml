@@ -13,8 +13,9 @@
 #   注意：手动运行勾选 force_engine_rebuild 只影响当次构建，不会覆盖已有缓存；
 #   要让新引擎进缓存，同样靠改 ENGINE_CACHE_VERSION 或改动引擎源码。
 #
-# 前置要求：runner 需要 Xcode 26.5+（iOS 26 SDK）。若 macos-26 标签不可用，
-# 改成 macos-latest 并确认其 Xcode 版本 >= 26.5。
+# 前置要求：runner 需要 Xcode 26+（iOS 26 SDK）。原用 macos-26 标签，但其
+# Runner 池容量不足、连续两次未接单，改用 macos-latest；开头有 Xcode 版本
+# 快速检查，不够新会立即失败而不是白编几小时。
 
 name: Build IPA
 
@@ -47,7 +48,7 @@ env:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-latest
     # 首次从零编 OpenJDK 很耗时，给足时间（GitHub 托管 runner 上限 360 分钟）
     timeout-minutes: 350
     steps:
@@ -65,6 +66,12 @@ jobs:
           echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
           uname -m
           df -h /
+          XCODE_VERSION=$(xcodebuild -version | head -n 1 | awk '{print $2}')
+          XCODE_MAJOR=${XCODE_VERSION%%.*}
+          if [ "$XCODE_MAJOR" -lt 26 ]; then
+            echo "::error::需要 Xcode 26+（iOS 26 SDK），当前 runner 只有 Xcode $XCODE_VERSION。改回 macos-26 标签或等镜像更新。"
+            exit 1
+          fi
 
       # ---------- 第一层缓存：XCFramework 本体 ----------
       - name: Restore XCFramework cache
