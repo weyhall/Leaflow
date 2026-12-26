@@ -5,15 +5,51 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ENGINE_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TOOLCHAIN_ROOT="$HOME/.local/legado-toolchain"
 OPENJDK_BUILD_ROOT="$TOOLCHAIN_ROOT/src/openjdk-mobile/build"
-HOST_JDK28="$OPENJDK_BUILD_ROOT/macosx-x86_64-server-release/jdk/bin"
 SIM_BUILD="$OPENJDK_BUILD_ROOT/iossim-x86_64-zero-release"
 DEV_BUILD="$OPENJDK_BUILD_ROOT/ios-aarch64-zero-release"
 LIBFFI_ROOT="$TOOLCHAIN_ROOT/libffi-ios"
+SLICES="${LEAFLOW_XCFRAMEWORK_SLICES:-all}" # all | device
 
 BUILD_TMP="$ENGINE_DIR/build/xcframework-stage"
 DIST_DIR="$ENGINE_DIR/dist"
 OUT_XCFRAMEWORK="$DIST_DIR/LegadoCoreEngine.xcframework"
 JAR_PATH="$ENGINE_DIR/build/libs/legado-core-all.jar"
+
+detect_host_jdk_bin() {
+  if [ -n "${HOST_JDK_BIN:-}" ] && [ -x "${HOST_JDK_BIN}/jlink" ]; then
+    echo "$HOST_JDK_BIN"
+    return 0
+  fi
+  local host_arch
+  host_arch="$(uname -m)"
+  local -a candidates=()
+  if [ "$host_arch" = "arm64" ] || [ "$host_arch" = "aarch64" ]; then
+    candidates=(
+      "$OPENJDK_BUILD_ROOT/macosx-aarch64-server-release/jdk/bin"
+      "$OPENJDK_BUILD_ROOT/macosx-aarch64-server-release/images/jdk/bin"
+      "$OPENJDK_BUILD_ROOT/macosx-x86_64-server-release/jdk/bin"
+      "$OPENJDK_BUILD_ROOT/macosx-x86_64-server-release/images/jdk/bin"
+    )
+  else
+    candidates=(
+      "$OPENJDK_BUILD_ROOT/macosx-x86_64-server-release/jdk/bin"
+      "$OPENJDK_BUILD_ROOT/macosx-x86_64-server-release/images/jdk/bin"
+      "$OPENJDK_BUILD_ROOT/macosx-aarch64-server-release/jdk/bin"
+      "$OPENJDK_BUILD_ROOT/macosx-aarch64-server-release/images/jdk/bin"
+    )
+  fi
+  for c in "${candidates[@]}"; do
+    if [ -x "$c/jlink" ]; then
+      echo "$c"
+      return 0
+    fi
+  done
+  echo "ERROR: Could not find Host JDK with jlink under $OPENJDK_BUILD_ROOT" >&2
+  return 1
+}
+
+HOST_JDK28="$(detect_host_jdk_bin)"
+echo ">>> Using Host JDK bin: $HOST_JDK28 (slices: $SLICES)"
 
 echo ">>> [1/4] Building legado-core-all.jar via Gradle..."
 JAVA_HOME="$TOOLCHAIN_ROOT/jdk21/Contents/Home" \
@@ -48,15 +84,20 @@ build_jimage() {
   local ARCH_OVERRIDE_BUILD="$3"
   local OUT_CACHE="$ENGINE_DIR/build/jimage-cache-$ARCH_KEY"
 
+  local BASE_BUILD="$SIM_BUILD"
+  if [ ! -d "$BASE_BUILD/jdk/modules" ]; then
+    BASE_BUILD="${ARCH_OVERRIDE_BUILD:-$DEV_BUILD}"
+  fi
+
   # Rebuild whenever module list, OpenJDK archive, conf, cacerts, or tzdb.dat changes
   local SIG_PARTS=("${MODS[@]}")
-  local SIG_SOURCE="${ARCH_OVERRIDE_BUILD:-$SIM_BUILD}/images/static-libs/lib/zero/libjvm.a"
+  local SIG_SOURCE="${ARCH_OVERRIDE_BUILD:-$BASE_BUILD}/images/static-libs/lib/zero/libjvm.a"
   for asset in \
     "$SIG_SOURCE" \
-    "$SIM_BUILD/jdk/lib/tzdb.dat" \
-    "$SIM_BUILD/jdk/lib/security/cacerts" \
+    "$BASE_BUILD/jdk/lib/tzdb.dat" \
+    "$BASE_BUILD/jdk/lib/security/cacerts" \
     "${ARCH_OVERRIDE_BUILD:+$ARCH_OVERRIDE_BUILD/jdk/lib/security/cacerts}" \
-    "$SIM_BUILD/jdk/conf/security/java.security"; do
+    "$BASE_BUILD/jdk/conf/security/java.security"; do
     if [ -n "$asset" ] && [ -f "$asset" ]; then
       SIG_PARTS+=("$(stat -f '%z-%m' "$asset" 2>/dev/null || wc -c < "$asset")")
     fi
@@ -75,7 +116,7 @@ build_jimage() {
   mkdir -p "$STAGE_CLEAN" "$STAGE_JMODS"
 
   for m in "${MODS[@]}"; do
-    local BASE_DIR="$SIM_BUILD/jdk/modules/$m"
+    local BASE_DIR="$BASE_BUILD/jdk/modules/$m"
     if [ ! -d "$BASE_DIR" ]; then
       echo "ERROR: Missing JDK module directory: $BASE_DIR" >&2
       exit 1
@@ -85,7 +126,7 @@ build_jimage() {
     # Copy base module without OpenJDK build stamp/metadata files (_the.*)
     cp -RL "$BASE_DIR/." "$CLEAN_MOD/"
     # Overlay architecture-specific classes (e.g. Architecture.class, PlatformProps.class) for device arm64
-    if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ -d "$ARCH_OVERRIDE_BUILD/jdk/modules/$m" ]; then
+    if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ "$ARCH_OVERRIDE_BUILD" != "$BASE_BUILD" ] && [ -d "$ARCH_OVERRIDE_BUILD/jdk/modules/$m" ]; then
       cp -RL "$ARCH_OVERRIDE_BUILD/jdk/modules/$m/." "$CLEAN_MOD/"
     fi
     find "$CLEAN_MOD" -name '_the.*' -delete
@@ -107,23 +148,23 @@ build_jimage() {
     --output "$OUT_CACHE"
 
   mkdir -p "$OUT_CACHE/conf" "$OUT_CACHE/lib/security"
-  if [ ! -d "$SIM_BUILD/jdk/conf" ] || [ ! -d "$SIM_BUILD/jdk/lib/security" ] || [ ! -f "$SIM_BUILD/jdk/lib/tzdb.dat" ]; then
-    echo "ERROR: Missing required OpenJDK runtime assets under $SIM_BUILD/jdk" >&2
+  if [ ! -d "$BASE_BUILD/jdk/conf" ] || [ ! -d "$BASE_BUILD/jdk/lib/security" ] || [ ! -f "$BASE_BUILD/jdk/lib/tzdb.dat" ]; then
+    echo "ERROR: Missing required OpenJDK runtime assets under $BASE_BUILD/jdk" >&2
     exit 1
   fi
-  cp -RL "$SIM_BUILD/jdk/conf/"* "$OUT_CACHE/conf/"
-  if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ -d "$ARCH_OVERRIDE_BUILD/jdk/conf" ]; then
+  cp -RL "$BASE_BUILD/jdk/conf/"* "$OUT_CACHE/conf/"
+  if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ "$ARCH_OVERRIDE_BUILD" != "$BASE_BUILD" ] && [ -d "$ARCH_OVERRIDE_BUILD/jdk/conf" ]; then
     cp -RL "$ARCH_OVERRIDE_BUILD/jdk/conf/"* "$OUT_CACHE/conf/"
   fi
-  cp -RL "$SIM_BUILD/jdk/lib/security/"* "$OUT_CACHE/lib/security/"
-  if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ -d "$ARCH_OVERRIDE_BUILD/jdk/lib/security" ]; then
+  cp -RL "$BASE_BUILD/jdk/lib/security/"* "$OUT_CACHE/lib/security/"
+  if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ "$ARCH_OVERRIDE_BUILD" != "$BASE_BUILD" ] && [ -d "$ARCH_OVERRIDE_BUILD/jdk/lib/security" ]; then
     cp -RL "$ARCH_OVERRIDE_BUILD/jdk/lib/security/"* "$OUT_CACHE/lib/security/"
   fi
-  cp -L "$SIM_BUILD/jdk/lib/tzdb.dat" "$OUT_CACHE/lib/"
+  cp -L "$BASE_BUILD/jdk/lib/tzdb.dat" "$OUT_CACHE/lib/"
   if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ -f "$ARCH_OVERRIDE_BUILD/jdk/lib/jvm.cfg" ]; then
     cp -L "$ARCH_OVERRIDE_BUILD/jdk/lib/jvm.cfg" "$OUT_CACHE/lib/"
-  elif [ -f "$SIM_BUILD/jdk/lib/jvm.cfg" ]; then
-    cp -L "$SIM_BUILD/jdk/lib/jvm.cfg" "$OUT_CACHE/lib/"
+  elif [ -f "$BASE_BUILD/jdk/lib/jvm.cfg" ]; then
+    cp -L "$BASE_BUILD/jdk/lib/jvm.cfg" "$OUT_CACHE/lib/"
   fi
   if [ ! -f "$OUT_CACHE/lib/modules" ] || [ ! -f "$OUT_CACHE/lib/security/cacerts" ] || [ ! -f "$OUT_CACHE/lib/tzdb.dat" ]; then
     echo "ERROR: Incomplete jimage cache at $OUT_CACHE (missing modules/cacerts/tzdb.dat)" >&2
@@ -135,7 +176,9 @@ build_jimage() {
   ls -lh "$OUT_CACHE/lib/modules"
 }
 
-build_jimage "x86_64" "ios-x86_64" ""
+if [ "$SLICES" != "device" ]; then
+  build_jimage "x86_64" "ios-x86_64" ""
+fi
 build_jimage "arm64" "ios-aarch64" "$DEV_BUILD"
 
 build_slice() {
@@ -256,19 +299,27 @@ EOF
 rm -rf "$BUILD_TMP" "$OUT_XCFRAMEWORK"
 mkdir -p "$BUILD_TMP" "$DIST_DIR"
 
-build_slice "ios-simulator" "iphonesimulator" "x86_64-apple-ios16.0-simulator" \
-  "$SIM_BUILD" "$LIBFFI_ROOT/simulator-x86_64/libffi.a" "iPhoneSimulator" \
-  "$ENGINE_DIR/build/jimage-cache-x86_64"
+if [ "$SLICES" != "device" ]; then
+  build_slice "ios-simulator" "iphonesimulator" "x86_64-apple-ios16.0-simulator" \
+    "$SIM_BUILD" "$LIBFFI_ROOT/simulator-x86_64/libffi.a" "iPhoneSimulator" \
+    "$ENGINE_DIR/build/jimage-cache-x86_64"
+fi
 
 build_slice "ios-device" "iphoneos" "arm64-apple-ios16.0" \
   "$DEV_BUILD" "$LIBFFI_ROOT/device/libffi.a" "iPhoneOS" \
   "$ENGINE_DIR/build/jimage-cache-arm64"
 
 echo ">>> [4/4] Packaging LegadoCoreEngine.xcframework..."
-xcodebuild -create-xcframework \
-  -framework "$BUILD_TMP/ios-simulator/LegadoCoreEngine.framework" \
-  -framework "$BUILD_TMP/ios-device/LegadoCoreEngine.framework" \
-  -output "$OUT_XCFRAMEWORK"
+if [ "$SLICES" = "device" ]; then
+  xcodebuild -create-xcframework \
+    -framework "$BUILD_TMP/ios-device/LegadoCoreEngine.framework" \
+    -output "$OUT_XCFRAMEWORK"
+else
+  xcodebuild -create-xcframework \
+    -framework "$BUILD_TMP/ios-simulator/LegadoCoreEngine.framework" \
+    -framework "$BUILD_TMP/ios-device/LegadoCoreEngine.framework" \
+    -output "$OUT_XCFRAMEWORK"
+fi
 
 echo ">>> DONE: $OUT_XCFRAMEWORK"
 du -sh "$OUT_XCFRAMEWORK"

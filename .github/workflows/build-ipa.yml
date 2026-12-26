@@ -1,10 +1,10 @@
 # Leaflow 自动编译：从源码构建 LegadoCoreEngine.xcframework + 打包未签名 IPA 并发布到 Release
 #
 # 触发方式：
-#   1. 手动运行（Actions 页 -> Build IPA -> Run workflow），可填版本号、是否强制重编引擎
-#   2. 推送 v* 标签（如 v1.0.2），自动构建并以该标签发布 Release
+#   1. 手动运行（Actions 页 -> Build IPA -> Run workflow），可填版本号、是否强制重编引擎、切片模式
+#   2. 推送 v* 标签（如 v3.0.1），自动构建并以该标签发布 Release
 #
-# 缓存策略（两层）：
+# 缓存策略（两层，按切片模式隔离）：
 #   - 第一层：LegadoCoreEngine.xcframework 本体。引擎相关源码没变就直接命中，
 #     跳过整个引擎构建（OpenJDK 编译是最耗时的部分），只编 App 打包。
 #   - 第二层：工具链 + OpenJDK 构建产物。只改 Legado Kotlin 引擎代码时，
@@ -12,10 +12,6 @@
 #   想彻底从零重编（比如 openjdk/mobile 上游更新后）：把下面 ENGINE_CACHE_VERSION 加 1。
 #   注意：手动运行勾选 force_engine_rebuild 只影响当次构建，不会覆盖已有缓存；
 #   要让新引擎进缓存，同样靠改 ENGINE_CACHE_VERSION 或改动引擎源码。
-#
-# 前置要求：runner 需要 Xcode 26+（iOS 26 SDK）。原用 macos-26 标签，但其
-# Runner 池容量不足、连续两次未接单，改用 macos-latest；开头有 Xcode 版本
-# 快速检查，不够新会立即失败而不是白编几小时。
 
 name: Build IPA
 
@@ -23,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release 版本标签（如 v1.0.2），留空则按 App 版本自动生成"
+        description: "Release 版本标签（如 v3.0.1），留空则按 App 版本自动生成"
         required: false
         type: string
       force_engine_rebuild:
@@ -31,6 +27,14 @@ on:
         required: false
         type: boolean
         default: false
+      xcframework_slices:
+        description: "XCFramework 切片模式（device 仅编真机 arm64，更快；all 含模拟器 x86_64）"
+        required: false
+        type: choice
+        default: "device"
+        options:
+          - "device"
+          - "all"
   push:
     tags:
       - "v*"
@@ -44,7 +48,7 @@ concurrency:
 
 env:
   # 改这个数字可让两层缓存全部失效，强制从零重编引擎
-  ENGINE_CACHE_VERSION: "1"
+  ENGINE_CACHE_VERSION: "2"
 
 jobs:
   build:
@@ -55,21 +59,43 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Select newest Xcode
+      - name: Resolve build configuration
+        id: cfg
+        env:
+          INPUT_SLICES: ${{ inputs.xcframework_slices }}
+        run: |
+          SLICES="${INPUT_SLICES:-device}"
+          HOST_ARCH="$(uname -m)"
+          if [ "$HOST_ARCH" = "arm64" ] || [ "$HOST_ARCH" = "aarch64" ]; then
+            HOST_CONF="macosx-aarch64-server-release"
+          else
+            HOST_CONF="macosx-x86_64-server-release"
+          fi
+          echo "slices=$SLICES" >> "$GITHUB_OUTPUT"
+          echo "host_arch=$HOST_ARCH" >> "$GITHUB_OUTPUT"
+          echo "host_conf=$HOST_CONF" >> "$GITHUB_OUTPUT"
+          echo "Build config: slices=$SLICES, host_arch=$HOST_ARCH, host_conf=$HOST_CONF"
+
+      - name: Select newest Xcode 26+
         run: |
           ls -d /Applications/Xcode*.app || true
-          XCODE_APP=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1)
+          XCODE_APP=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode-26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -z "$XCODE_APP" ]; then
+            XCODE_APP=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
           if [ -n "$XCODE_APP" ]; then
+            echo "Selecting $XCODE_APP"
             sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           fi
           xcodebuild -version
           echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
           uname -m
+          sysctl -n hw.ncpu
           df -h /
           XCODE_VERSION=$(xcodebuild -version | head -n 1 | awk '{print $2}')
           XCODE_MAJOR=${XCODE_VERSION%%.*}
           if [ "$XCODE_MAJOR" -lt 26 ]; then
-            echo "::error::需要 Xcode 26+（iOS 26 SDK），当前 runner 只有 Xcode $XCODE_VERSION。改回 macos-26 标签或等镜像更新。"
+            echo "::error::需要 Xcode 26+（iOS 26 SDK），当前 runner 只有 Xcode $XCODE_VERSION。"
             exit 1
           fi
 
@@ -80,7 +106,7 @@ jobs:
         with:
           path: LegadoJvmEngine/dist/LegadoCoreEngine.xcframework
           key: >-
-            legado-xcframework-v${{ env.ENGINE_CACHE_VERSION }}-${{
+            legado-xcframework-${{ steps.cfg.outputs.slices }}-v${{ env.ENGINE_CACHE_VERSION }}-${{
             hashFiles('LegadoJvmEngine/src/**', 'LegadoJvmEngine/objc/**',
             'LegadoJvmEngine/scripts/**', 'LegadoJvmEngine/build.gradle.kts',
             'LegadoJvmEngine/settings.gradle.kts', 'OpenJdkMobile/scripts/**') }}
@@ -94,16 +120,15 @@ jobs:
         with:
           path: |
             ~/.local/legado-toolchain/jdk26
-            ~/.local/legado-toolchain/tools
-            ~/.local/legado-toolchain/gradle
             ~/.local/legado-toolchain/libffi-ios
-            ~/.local/legado-toolchain/src/openjdk-mobile/build/macosx-x86_64-server-release/jdk
+            ~/.local/legado-toolchain/src/openjdk-mobile/build/${{ steps.cfg.outputs.host_conf }}/jdk
+            ~/.local/legado-toolchain/src/openjdk-mobile/build/${{ steps.cfg.outputs.host_conf }}/images/jdk
             ~/.local/legado-toolchain/src/openjdk-mobile/build/iossim-x86_64-zero-release/images/static-libs
             ~/.local/legado-toolchain/src/openjdk-mobile/build/iossim-x86_64-zero-release/jdk
             ~/.local/legado-toolchain/src/openjdk-mobile/build/ios-aarch64-zero-release/images/static-libs
             ~/.local/legado-toolchain/src/openjdk-mobile/build/ios-aarch64-zero-release/jdk
           key: >-
-            legado-engine-deps-v${{ env.ENGINE_CACHE_VERSION }}-${{
+            legado-engine-deps-${{ steps.cfg.outputs.slices }}-${{ steps.cfg.outputs.host_arch }}-v${{ env.ENGINE_CACHE_VERSION }}-${{
             hashFiles('OpenJdkMobile/scripts/**') }}
 
       - name: Plan engine build
@@ -126,11 +151,6 @@ jobs:
           echo "xcframework cache-hit=$XCF_HIT, deps cache-hit=$DEPS_HIT, force=$FORCE"
           echo "need_engine=$NEED_ENGINE, need_openjdk=$NEED_OPENJDK"
 
-      # Boot JDK 26 是 x64 版，Apple Silicon runner 上靠 Rosetta 运行
-      - name: Install Rosetta 2
-        if: steps.plan.outputs.need_engine == 'true'
-        run: sudo softwareupdate --install-rosetta --agree-to-license || true
-
       - name: Free disk space
         if: steps.plan.outputs.need_openjdk == 'true'
         run: |
@@ -140,12 +160,12 @@ jobs:
 
       - name: Set up JDK 21
         if: steps.plan.outputs.need_engine == 'true'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "21"
 
-      # 构建脚本写死了 $HOME/.local/legado-toolchain/jdk21/Contents/Home
+      # 构建脚本默认使用 $HOME/.local/legado-toolchain/jdk21/Contents/Home
       - name: Link JDK 21 into toolchain layout
         if: steps.plan.outputs.need_engine == 'true'
         run: |
@@ -153,31 +173,68 @@ jobs:
           ln -sfn "$JAVA_HOME" "$HOME/.local/legado-toolchain/jdk21/Contents/Home"
           "$HOME/.local/legado-toolchain/jdk21/Contents/Home/bin/java" -version
 
+      # 通过 Homebrew 快速准备 m4 / autoconf / make / gradle，避免 setup_toolchain.sh 从源码编 GNU 工具
+      - name: Prepare GNU tools and Gradle via Homebrew
+        if: steps.plan.outputs.need_engine == 'true'
+        run: |
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install m4 autoconf make gradle
+          TOOLS_BIN="$HOME/.local/legado-toolchain/tools/bin"
+          GRADLE_BIN="$HOME/.local/legado-toolchain/gradle/bin"
+          mkdir -p "$TOOLS_BIN" "$GRADLE_BIN"
+          M4_PREFIX="$(brew --prefix m4)"
+          AC_PREFIX="$(brew --prefix autoconf)"
+          MAKE_PREFIX="$(brew --prefix make)"
+          ln -sfn "$M4_PREFIX/bin/m4" "$TOOLS_BIN/m4"
+          for tool in autoconf autoheader autom4te autoreconf; do
+            ln -sfn "$AC_PREFIX/bin/$tool" "$TOOLS_BIN/$tool"
+          done
+          ln -sfn "$MAKE_PREFIX/bin/gmake" "$TOOLS_BIN/make"
+          ln -sfn "$(command -v gradle)" "$GRADLE_BIN/gradle"
+          "$TOOLS_BIN/m4" --version | head -n 1
+          "$TOOLS_BIN/autoconf" --version | head -n 1
+          "$TOOLS_BIN/make" --version | head -n 1
+          JAVA_HOME="$HOME/.local/legado-toolchain/jdk21/Contents/Home" "$GRADLE_BIN/gradle" --version | grep '^Gradle '
+
       # ---------- OpenJDK 构建（第二层缓存未命中时才跑） ----------
       - name: Set up OpenJDK Mobile toolchain
         if: steps.plan.outputs.need_openjdk == 'true'
+        env:
+          CI: "true"
+          LEAFLOW_LIBFFI_SLICES: ${{ steps.cfg.outputs.slices }}
         run: bash OpenJdkMobile/scripts/setup_toolchain.sh
 
-      - name: Build Host JDK (jmod/jlink for jimage)
+      # 注意：macOS 上不能加 --enable-headless-only（configure 直接报错）；
+      # 注释不要放在反斜杠续行之间，避免打断 PATH 环境变量传递。
+      - name: Build Host JDK (jmod/jlink + build-jdk)
         if: steps.plan.outputs.need_openjdk == 'true'
+        env:
+          HOST_CONF: ${{ steps.cfg.outputs.host_conf }}
         run: |
           cd "$HOME/.local/legado-toolchain/src/openjdk-mobile"
-          if [ ! -x build/macosx-x86_64-server-release/jdk/bin/jlink ]; then
-            PATH="$HOME/.local/legado-toolchain/tools/bin:$PATH" \
-              # 注意：macOS 上不能加 --enable-headless-only（configure 直接报错），
-              # 文档里的该参数已去掉；Host JDK 只用来跑 jmod/jlink，全量构建无妨。
-              bash configure \
-                --with-conf-name=macosx-x86_64-server-release \
-                --with-boot-jdk="$HOME/.local/legado-toolchain/jdk26/Contents/Home" \
-                --disable-warnings-as-errors
-            PATH="$HOME/.local/legado-toolchain/tools/bin:$PATH" \
-              make CONF=macosx-x86_64-server-release JOBS="$(sysctl -n hw.ncpu)" jdk-image
+          if [ ! -x "build/$HOST_CONF/jdk/bin/jlink" ] && [ ! -x "build/$HOST_CONF/images/jdk/bin/jlink" ]; then
+            PATH="$HOME/.local/legado-toolchain/tools/bin:$PATH" bash configure \
+              --with-conf-name="$HOST_CONF" \
+              --with-boot-jdk="$HOME/.local/legado-toolchain/jdk26/Contents/Home" \
+              --disable-warnings-as-errors
+            PATH="$HOME/.local/legado-toolchain/tools/bin:$PATH" make CONF="$HOST_CONF" JOBS="$(sysctl -n hw.ncpu)" jdk-image
           fi
-          build/macosx-x86_64-server-release/jdk/bin/java -version
+          if [ -x "build/$HOST_CONF/images/jdk/bin/java" ]; then
+            "build/$HOST_CONF/images/jdk/bin/java" -version
+          else
+            "build/$HOST_CONF/jdk/bin/java" -version
+          fi
 
-      - name: Build OpenJDK iOS static libs (sim x86_64 + device arm64)
+      - name: Build OpenJDK iOS static libs
         if: steps.plan.outputs.need_openjdk == 'true'
-        run: bash OpenJdkMobile/scripts/build_openjdk_ios.sh all
+        env:
+          HOST_CONF: ${{ steps.cfg.outputs.host_conf }}
+          SLICES: ${{ steps.cfg.outputs.slices }}
+        run: |
+          BUILD_JDK="$HOME/.local/legado-toolchain/src/openjdk-mobile/build/$HOST_CONF/images/jdk"
+          if [ ! -x "$BUILD_JDK/bin/java" ]; then
+            BUILD_JDK="$HOME/.local/legado-toolchain/src/openjdk-mobile/build/$HOST_CONF/jdk"
+          fi
+          OPENJDK_BUILD_JDK="$BUILD_JDK" bash OpenJdkMobile/scripts/build_openjdk_ios.sh "$SLICES"
 
       # OpenJDK 产物一编完就存缓存，后面步骤失败也不用重编
       - name: Save engine deps cache
@@ -186,21 +243,28 @@ jobs:
         with:
           path: |
             ~/.local/legado-toolchain/jdk26
-            ~/.local/legado-toolchain/tools
-            ~/.local/legado-toolchain/gradle
             ~/.local/legado-toolchain/libffi-ios
-            ~/.local/legado-toolchain/src/openjdk-mobile/build/macosx-x86_64-server-release/jdk
+            ~/.local/legado-toolchain/src/openjdk-mobile/build/${{ steps.cfg.outputs.host_conf }}/jdk
+            ~/.local/legado-toolchain/src/openjdk-mobile/build/${{ steps.cfg.outputs.host_conf }}/images/jdk
             ~/.local/legado-toolchain/src/openjdk-mobile/build/iossim-x86_64-zero-release/images/static-libs
             ~/.local/legado-toolchain/src/openjdk-mobile/build/iossim-x86_64-zero-release/jdk
             ~/.local/legado-toolchain/src/openjdk-mobile/build/ios-aarch64-zero-release/images/static-libs
             ~/.local/legado-toolchain/src/openjdk-mobile/build/ios-aarch64-zero-release/jdk
           key: >-
-            legado-engine-deps-v${{ env.ENGINE_CACHE_VERSION }}-${{
+            legado-engine-deps-${{ steps.cfg.outputs.slices }}-${{ steps.cfg.outputs.host_arch }}-v${{ env.ENGINE_CACHE_VERSION }}-${{
             hashFiles('OpenJdkMobile/scripts/**') }}
 
-      # ---------- 打包 XCFramework ----------
+      # ---------- 单元测试 + 打包 XCFramework ----------
+      - name: Run LegadoJvmEngine unit tests
+        if: steps.plan.outputs.need_engine == 'true'
+        run: |
+          JAVA_HOME="$HOME/.local/legado-toolchain/jdk21/Contents/Home" \
+            "$HOME/.local/legado-toolchain/gradle/bin/gradle" -p LegadoJvmEngine --no-daemon test
+
       - name: Package LegadoCoreEngine.xcframework
         if: steps.plan.outputs.need_engine == 'true'
+        env:
+          LEAFLOW_XCFRAMEWORK_SLICES: ${{ steps.cfg.outputs.slices }}
         run: bash LegadoJvmEngine/scripts/build_xcframework.sh
 
       - name: Save XCFramework cache
@@ -209,16 +273,21 @@ jobs:
         with:
           path: LegadoJvmEngine/dist/LegadoCoreEngine.xcframework
           key: >-
-            legado-xcframework-v${{ env.ENGINE_CACHE_VERSION }}-${{
+            legado-xcframework-${{ steps.cfg.outputs.slices }}-v${{ env.ENGINE_CACHE_VERSION }}-${{
             hashFiles('LegadoJvmEngine/src/**', 'LegadoJvmEngine/objc/**',
             'LegadoJvmEngine/scripts/**', 'LegadoJvmEngine/build.gradle.kts',
             'LegadoJvmEngine/settings.gradle.kts', 'OpenJdkMobile/scripts/**') }}
 
       - name: Verify XCFramework
         run: |
-          test -d LegadoJvmEngine/dist/LegadoCoreEngine.xcframework
-          du -sh LegadoJvmEngine/dist/LegadoCoreEngine.xcframework
-          ls LegadoJvmEngine/dist/LegadoCoreEngine.xcframework
+          XCF="LegadoJvmEngine/dist/LegadoCoreEngine.xcframework"
+          test -d "$XCF"
+          du -sh "$XCF"
+          ls -la "$XCF"
+          for bin in "$XCF"/*/LegadoCoreEngine.framework/LegadoCoreEngine; do
+            echo "Slice binary: $bin"
+            lipo -info "$bin"
+          done
 
       # ---------- 编 App + 打包未签名 IPA ----------
       - name: Cache SwiftPM packages
@@ -231,7 +300,17 @@ jobs:
           restore-keys: leaflow-spm-
 
       - name: Build unsigned IPA
-        run: bash Tools/build-ipa.sh
+        run: bash Tools/build-ipa.sh AD_HOC_CODE_SIGNING_ALLOWED=NO
+
+      - name: Verify IPA contents
+        run: |
+          IPA=$(ls dist/*.ipa | head -n 1)
+          ls -lh "$IPA"
+          unzip -l "$IPA" | grep -E "LegadoCoreEngine\.framework/lib/(lib/modules|legado-core-all\.jar)$"
+          TMP_CHK=$(mktemp -d)
+          unzip -q "$IPA" "Payload/*.app/Leaflow" -d "$TMP_CHK"
+          lipo -info "$TMP_CHK"/Payload/*.app/Leaflow
+          rm -rf "$TMP_CHK"
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
@@ -272,10 +351,10 @@ jobs:
           tag_name: ${{ steps.rel.outputs.tag }}
           name: Leaflow ${{ steps.rel.outputs.tag }}
           body: |
-            Leaflow 未签名 IPA，需用 AltStore / SideStore / 全能签等工具自签后安装。
+            Leaflow **iOS / iPadOS 26+** 未签名 `arm64` 安装包（基于 Xcode 26 / iOS 26 SDK 编译），需使用 AltStore / SideStore / TrollStore / 全能签等工具自签后安装。
 
-            - `Leaflow-*.ipa`：未签名安装包
-            - `LegadoCoreEngine.xcframework.zip`：预构建引擎，本地开发时解压到 `LegadoJvmEngine/dist/` 可跳过引擎构建
+            - `Leaflow-*.ipa`：未签名安装包（已内嵌 `LegadoCoreEngine.framework`、OpenJDK Mobile 运行时与 `legado-core-all.jar`）
+            - `LegadoCoreEngine.xcframework.zip`：预构建引擎（切片：`${{ steps.cfg.outputs.slices }}`），本地开发时解压到 `LegadoJvmEngine/dist/` 可跳过引擎构建
           files: |
             dist/*.ipa
             dist/LegadoCoreEngine.xcframework.zip

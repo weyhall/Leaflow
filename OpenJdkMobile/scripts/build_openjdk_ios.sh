@@ -46,6 +46,10 @@ build_slice() {
         --with-libffi-lib="$ffi_dir"
         --with-cups-include="$CUPS_INC"
       )
+      if [ -n "${OPENJDK_BUILD_JDK:-}" ] && [ -x "${OPENJDK_BUILD_JDK}/bin/java" ]; then
+        echo ">>> Reusing Host Build JDK: $OPENJDK_BUILD_JDK"
+        cfg_args+=(--with-build-jdk="$OPENJDK_BUILD_JDK")
+      fi
       if [ -n "$extra_flags" ]; then
         cfg_args+=(
           --with-extra-cflags="$extra_flags"
