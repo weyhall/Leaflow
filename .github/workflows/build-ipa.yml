@@ -131,6 +131,8 @@ jobs:
         with:
           path: |
             ~/.local/legado-toolchain/jdk26
+            ~/.local/legado-toolchain/tools
+            ~/.local/legado-toolchain/gradle
             ~/.local/legado-toolchain/libffi-ios
             ~/.local/legado-toolchain/src/openjdk-mobile/build/${{ steps.cfg.outputs.host_conf }}/jdk
             ~/.local/legado-toolchain/src/openjdk-mobile/build/${{ steps.cfg.outputs.host_conf }}/images/jdk
@@ -184,27 +186,38 @@ jobs:
           ln -sfn "$JAVA_HOME" "$HOME/.local/legado-toolchain/jdk21/Contents/Home"
           "$HOME/.local/legado-toolchain/jdk21/Contents/Home/bin/java" -version
 
-      # 通过 Homebrew 快速准备 m4 / autoconf / make / gradle，避免 setup_toolchain.sh 从源码编 GNU 工具
-      - name: Prepare GNU tools and Gradle via Homebrew
-        if: steps.plan.outputs.need_engine == 'true'
+      # 复用 runner 预装的 m4 / autoconf / gmake（不通过 Homebrew 装 gradle，以免拉取 arm64 openjdk 依赖，交由 setup_toolchain.sh 下载 Gradle 8.13）
+      - name: Prepare preinstalled GNU tools
+        if: steps.plan.outputs.need_openjdk == 'true'
         run: |
-          HOMEBREW_NO_AUTO_UPDATE=1 brew install m4 autoconf make gradle
           TOOLS_BIN="$HOME/.local/legado-toolchain/tools/bin"
-          GRADLE_BIN="$HOME/.local/legado-toolchain/gradle/bin"
-          mkdir -p "$TOOLS_BIN" "$GRADLE_BIN"
-          M4_PREFIX="$(brew --prefix m4)"
-          AC_PREFIX="$(brew --prefix autoconf)"
-          MAKE_PREFIX="$(brew --prefix make)"
-          ln -sfn "$M4_PREFIX/bin/m4" "$TOOLS_BIN/m4"
-          for tool in autoconf autoheader autom4te autoreconf; do
-            ln -sfn "$AC_PREFIX/bin/$tool" "$TOOLS_BIN/$tool"
-          done
-          ln -sfn "$MAKE_PREFIX/bin/gmake" "$TOOLS_BIN/make"
-          ln -sfn "$(command -v gradle)" "$GRADLE_BIN/gradle"
-          "$TOOLS_BIN/m4" --version | head -n 1
-          "$TOOLS_BIN/autoconf" --version | head -n 1
-          "$TOOLS_BIN/make" --version | head -n 1
-          JAVA_HOME="$HOME/.local/legado-toolchain/jdk21/Contents/Home" "$GRADLE_BIN/gradle" --version | grep '^Gradle '
+          mkdir -p "$TOOLS_BIN"
+          M4_PREFIX="$(brew --prefix m4 2>/dev/null || true)"
+          if [ -n "$M4_PREFIX" ] && [ -x "$M4_PREFIX/bin/m4" ]; then
+            ln -sfn "$M4_PREFIX/bin/m4" "$TOOLS_BIN/m4"
+          elif command -v m4 >/dev/null 2>&1; then
+            ln -sfn "$(command -v m4)" "$TOOLS_BIN/m4"
+          fi
+          AC_PREFIX="$(brew --prefix autoconf 2>/dev/null || true)"
+          if [ -n "$AC_PREFIX" ] && [ -x "$AC_PREFIX/bin/autoconf" ]; then
+            for tool in autoconf autoheader autom4te autoreconf; do
+              if [ -x "$AC_PREFIX/bin/$tool" ]; then
+                ln -sfn "$AC_PREFIX/bin/$tool" "$TOOLS_BIN/$tool"
+              fi
+            done
+          fi
+          if ! command -v gmake >/dev/null 2>&1; then
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install make || true
+          fi
+          MAKE_PREFIX="$(brew --prefix make 2>/dev/null || true)"
+          if [ -n "$MAKE_PREFIX" ] && [ -x "$MAKE_PREFIX/bin/gmake" ]; then
+            ln -sfn "$MAKE_PREFIX/bin/gmake" "$TOOLS_BIN/make"
+          elif command -v gmake >/dev/null 2>&1; then
+            ln -sfn "$(command -v gmake)" "$TOOLS_BIN/make"
+          fi
+          [ -x "$TOOLS_BIN/m4" ] && "$TOOLS_BIN/m4" --version | head -n 1 || echo "m4: will build in setup_toolchain.sh"
+          [ -x "$TOOLS_BIN/autoconf" ] && "$TOOLS_BIN/autoconf" --version | head -n 1 || echo "autoconf: will build in setup_toolchain.sh"
+          [ -x "$TOOLS_BIN/make" ] && "$TOOLS_BIN/make" --version | head -n 1 || echo "make: will build in setup_toolchain.sh"
 
       # ---------- OpenJDK 构建（第二层缓存未命中时才跑） ----------
       - name: Set up OpenJDK Mobile toolchain
@@ -254,6 +267,8 @@ jobs:
         with:
           path: |
             ~/.local/legado-toolchain/jdk26
+            ~/.local/legado-toolchain/tools
+            ~/.local/legado-toolchain/gradle
             ~/.local/legado-toolchain/libffi-ios
             ~/.local/legado-toolchain/src/openjdk-mobile/build/${{ steps.cfg.outputs.host_conf }}/jdk
             ~/.local/legado-toolchain/src/openjdk-mobile/build/${{ steps.cfg.outputs.host_conf }}/images/jdk
