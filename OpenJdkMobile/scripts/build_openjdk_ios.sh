@@ -16,6 +16,59 @@ if [ ! -d "$MOBILE_SRC" ]; then
   exit 1
 fi
 
+patch_ios_framework_dlopen() {
+  echo ">>> Patching OpenJDK Mobile dlopen(NULL, RTLD_FIRST) -> dladdr() for embedded iOS framework..."
+  python3 - "$MOBILE_SRC" <<'PY'
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+
+# 1. os_posix.cpp: os::get_default_process_handle()
+os_posix = root / "src/hotspot/os/posix/os_posix.cpp"
+text1 = os_posix.read_text(encoding="utf-8")
+marker1 = "dladdr((const void*)&os::get_default_process_handle"
+old1 = "  return (void*)::dlopen(nullptr, RTLD_FIRST);"
+new1 = """  Dl_info dli;
+  if (::dladdr((const void*)&os::get_default_process_handle, &dli) != 0 && dli.dli_fname != nullptr) {
+    void* h = ::dlopen(dli.dli_fname, RTLD_LAZY | RTLD_LOCAL);
+    if (h != nullptr) {
+      return h;
+    }
+  }
+  return RTLD_DEFAULT;"""
+if marker1 in text1:
+  print("os_posix.cpp already patched.")
+elif old1 in text1:
+  os_posix.write_text(text1.replace(old1, new1, 1), encoding="utf-8")
+  print("Patched os_posix.cpp successfully.")
+else:
+  sys.exit(f"ERROR: Could not find expected RTLD_FIRST pattern in {os_posix}")
+
+# 2. jni_util_md.c: getProcessHandle()
+jni_util = root / "src/java.base/unix/native/libjava/jni_util_md.c"
+text2 = jni_util.read_text(encoding="utf-8")
+marker2 = "dladdr((const void*)&getProcessHandle"
+old2 = "    procHandle = (void*)dlopen(NULL, RTLD_FIRST);"
+new2 = """    Dl_info dli;
+    if (dladdr((const void*)&getProcessHandle, &dli) != 0 && dli.dli_fname != NULL) {
+        procHandle = dlopen(dli.dli_fname, RTLD_LAZY | RTLD_LOCAL);
+    }
+    if (procHandle == NULL) {
+        procHandle = RTLD_DEFAULT;
+    }"""
+if marker2 in text2:
+  print("jni_util_md.c already patched.")
+elif old2 in text2:
+  jni_util.write_text(text2.replace(old2, new2, 1), encoding="utf-8")
+  print("Patched jni_util_md.c successfully.")
+else:
+  sys.exit(f"ERROR: Could not find expected RTLD_FIRST pattern in {jni_util}")
+PY
+}
+
+patch_ios_framework_dlopen
+
 build_slice() {
   local conf_name="$1"
   local target_triple="$2"

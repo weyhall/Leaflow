@@ -195,8 +195,9 @@ build_jimage() {
     cp -L "$ARCH_OVERRIDE_BUILD/jdk/lib/jvm.cfg" "$OUT_CACHE/lib/"
   elif [ -f "$BASE_BUILD/jdk/lib/jvm.cfg" ]; then
     cp -L "$BASE_BUILD/jdk/lib/jvm.cfg" "$OUT_CACHE/lib/"
-  elif [ -f "$HOST_JDK_IMAGE/lib/jvm.cfg" ]; then
-    cp -L "$HOST_JDK_IMAGE/lib/jvm.cfg" "$OUT_CACHE/lib/"
+  else
+    # Never copy macOS Host JDK's -server KNOWN into iOS Zero VM runtime.
+    printf '%s\n' '-zero KNOWN' > "$OUT_CACHE/lib/jvm.cfg"
   fi
   if [ ! -f "$OUT_CACHE/lib/modules" ] || [ ! -f "$OUT_CACHE/lib/security/cacerts" ] || [ ! -f "$OUT_CACHE/lib/tzdb.dat" ]; then
     echo "ERROR: Incomplete jimage cache at $OUT_CACHE (missing modules/cacerts/tzdb.dat)" >&2
@@ -324,6 +325,23 @@ EOF
   cp -RL "$JIMAGE_CACHE/lib/security/"* "$FW_DIR/lib/lib/security/"
   cp -RL "$JIMAGE_CACHE/conf/"* "$FW_DIR/lib/conf/"
   cp "$JAR_PATH" "$FW_DIR/lib/legado-core-all.jar"
+
+  # Verify required JNI/ZIP symbols are exported from the dynamic framework image
+  local SYMS
+  SYMS="$(nm -gU "$FW_DIR/LegadoCoreEngine" | awk '{print $3}')"
+  for req_sym in \
+    _ZIP_InflateFully \
+    _JNI_CreateJavaVM \
+    _JNI_OnLoad_java \
+    _JNI_OnLoad_zip \
+    _JNI_OnLoad_nio \
+    _JNI_OnLoad_net; do
+    if ! printf '%s\n' "$SYMS" | grep -qx "$req_sym"; then
+      echo "ERROR: Missing required exported symbol in $FW_DIR/LegadoCoreEngine: $req_sym" >&2
+      exit 1
+    fi
+  done
+  echo ">>> Verified exported JNI/ZIP symbols in $SLICE_NAME framework"
 
   du -sh "$FW_DIR" "$FW_DIR/LegadoCoreEngine"
 }
