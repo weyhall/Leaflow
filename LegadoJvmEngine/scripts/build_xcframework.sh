@@ -49,7 +49,15 @@ detect_host_jdk_bin() {
 }
 
 HOST_JDK28="$(detect_host_jdk_bin)"
-echo ">>> Using Host JDK bin: $HOST_JDK28 (slices: $SLICES)"
+HOST_JDK_PARENT="$(cd "$HOST_JDK28/.." && pwd)"
+if [ -d "$HOST_JDK_PARENT/modules" ]; then
+  HOST_JDK_EXPLODED="$HOST_JDK_PARENT"
+elif [ -d "$(cd "$HOST_JDK28/../../.." && pwd)/jdk/modules" ]; then
+  HOST_JDK_EXPLODED="$(cd "$HOST_JDK28/../../.." && pwd)/jdk"
+else
+  HOST_JDK_EXPLODED="$HOST_JDK_PARENT"
+fi
+echo ">>> Using Host JDK bin: $HOST_JDK28 (exploded: $HOST_JDK_EXPLODED, slices: $SLICES)"
 
 echo ">>> [1/4] Building legado-core-all.jar via Gradle..."
 JAVA_HOME="$TOOLCHAIN_ROOT/jdk21/Contents/Home" \
@@ -118,15 +126,20 @@ build_jimage() {
   for m in "${MODS[@]}"; do
     local BASE_DIR="$BASE_BUILD/jdk/modules/$m"
     if [ ! -d "$BASE_DIR" ]; then
-      echo "ERROR: Missing JDK module directory: $BASE_DIR" >&2
-      exit 1
+      if [ -d "$HOST_JDK_EXPLODED/modules/$m" ]; then
+        echo ">>> Module $m not in $BASE_BUILD/jdk/modules, using Host JDK bytecode from $HOST_JDK_EXPLODED/modules/$m"
+        BASE_DIR="$HOST_JDK_EXPLODED/modules/$m"
+      else
+        echo "ERROR: Missing JDK module directory: $BASE_BUILD/jdk/modules/$m (and $HOST_JDK_EXPLODED/modules/$m)" >&2
+        exit 1
+      fi
     fi
     local CLEAN_MOD="$STAGE_CLEAN/$m"
     mkdir -p "$CLEAN_MOD"
     # Copy base module without OpenJDK build stamp/metadata files (_the.*)
     cp -RL "$BASE_DIR/." "$CLEAN_MOD/"
     # Overlay architecture-specific classes (e.g. Architecture.class, PlatformProps.class) for device arm64
-    if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ "$ARCH_OVERRIDE_BUILD" != "$BASE_BUILD" ] && [ -d "$ARCH_OVERRIDE_BUILD/jdk/modules/$m" ]; then
+    if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ -d "$ARCH_OVERRIDE_BUILD/jdk/modules/$m" ] && [ "$ARCH_OVERRIDE_BUILD/jdk/modules/$m" != "$BASE_DIR" ]; then
       cp -RL "$ARCH_OVERRIDE_BUILD/jdk/modules/$m/." "$CLEAN_MOD/"
     fi
     find "$CLEAN_MOD" -name '_the.*' -delete
@@ -148,23 +161,31 @@ build_jimage() {
     --output "$OUT_CACHE"
 
   mkdir -p "$OUT_CACHE/conf" "$OUT_CACHE/lib/security"
-  if [ ! -d "$BASE_BUILD/jdk/conf" ] || [ ! -d "$BASE_BUILD/jdk/lib/security" ] || [ ! -f "$BASE_BUILD/jdk/lib/tzdb.dat" ]; then
-    echo "ERROR: Missing required OpenJDK runtime assets under $BASE_BUILD/jdk" >&2
+  local CONF_SRC="$BASE_BUILD/jdk/conf"
+  [ -d "$CONF_SRC" ] || CONF_SRC="$HOST_JDK_EXPLODED/conf"
+  local SEC_SRC="$BASE_BUILD/jdk/lib/security"
+  [ -d "$SEC_SRC" ] || SEC_SRC="$HOST_JDK_EXPLODED/lib/security"
+  local TZDB_SRC="$BASE_BUILD/jdk/lib/tzdb.dat"
+  [ -f "$TZDB_SRC" ] || TZDB_SRC="$HOST_JDK_EXPLODED/lib/tzdb.dat"
+  if [ ! -d "$CONF_SRC" ] || [ ! -d "$SEC_SRC" ] || [ ! -f "$TZDB_SRC" ]; then
+    echo "ERROR: Missing required OpenJDK runtime assets under $BASE_BUILD/jdk (and $HOST_JDK_EXPLODED)" >&2
     exit 1
   fi
-  cp -RL "$BASE_BUILD/jdk/conf/"* "$OUT_CACHE/conf/"
+  cp -RL "$CONF_SRC/"* "$OUT_CACHE/conf/"
   if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ "$ARCH_OVERRIDE_BUILD" != "$BASE_BUILD" ] && [ -d "$ARCH_OVERRIDE_BUILD/jdk/conf" ]; then
     cp -RL "$ARCH_OVERRIDE_BUILD/jdk/conf/"* "$OUT_CACHE/conf/"
   fi
-  cp -RL "$BASE_BUILD/jdk/lib/security/"* "$OUT_CACHE/lib/security/"
+  cp -RL "$SEC_SRC/"* "$OUT_CACHE/lib/security/"
   if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ "$ARCH_OVERRIDE_BUILD" != "$BASE_BUILD" ] && [ -d "$ARCH_OVERRIDE_BUILD/jdk/lib/security" ]; then
     cp -RL "$ARCH_OVERRIDE_BUILD/jdk/lib/security/"* "$OUT_CACHE/lib/security/"
   fi
-  cp -L "$BASE_BUILD/jdk/lib/tzdb.dat" "$OUT_CACHE/lib/"
+  cp -L "$TZDB_SRC" "$OUT_CACHE/lib/"
   if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ -f "$ARCH_OVERRIDE_BUILD/jdk/lib/jvm.cfg" ]; then
     cp -L "$ARCH_OVERRIDE_BUILD/jdk/lib/jvm.cfg" "$OUT_CACHE/lib/"
   elif [ -f "$BASE_BUILD/jdk/lib/jvm.cfg" ]; then
     cp -L "$BASE_BUILD/jdk/lib/jvm.cfg" "$OUT_CACHE/lib/"
+  elif [ -f "$HOST_JDK_EXPLODED/lib/jvm.cfg" ]; then
+    cp -L "$HOST_JDK_EXPLODED/lib/jvm.cfg" "$OUT_CACHE/lib/"
   fi
   if [ ! -f "$OUT_CACHE/lib/modules" ] || [ ! -f "$OUT_CACHE/lib/security/cacerts" ] || [ ! -f "$OUT_CACHE/lib/tzdb.dat" ]; then
     echo "ERROR: Incomplete jimage cache at $OUT_CACHE (missing modules/cacerts/tzdb.dat)" >&2
