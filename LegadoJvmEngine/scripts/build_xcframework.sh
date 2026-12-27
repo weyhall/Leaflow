@@ -25,19 +25,25 @@ detect_host_jdk_bin() {
   local -a candidates=()
   if [ "$host_arch" = "arm64" ] || [ "$host_arch" = "aarch64" ]; then
     candidates=(
-      "$OPENJDK_BUILD_ROOT/macosx-aarch64-server-release/jdk/bin"
       "$OPENJDK_BUILD_ROOT/macosx-aarch64-server-release/images/jdk/bin"
-      "$OPENJDK_BUILD_ROOT/macosx-x86_64-server-release/jdk/bin"
+      "$OPENJDK_BUILD_ROOT/macosx-aarch64-server-release/jdk/bin"
       "$OPENJDK_BUILD_ROOT/macosx-x86_64-server-release/images/jdk/bin"
+      "$OPENJDK_BUILD_ROOT/macosx-x86_64-server-release/jdk/bin"
     )
   else
     candidates=(
-      "$OPENJDK_BUILD_ROOT/macosx-x86_64-server-release/jdk/bin"
       "$OPENJDK_BUILD_ROOT/macosx-x86_64-server-release/images/jdk/bin"
-      "$OPENJDK_BUILD_ROOT/macosx-aarch64-server-release/jdk/bin"
+      "$OPENJDK_BUILD_ROOT/macosx-x86_64-server-release/jdk/bin"
       "$OPENJDK_BUILD_ROOT/macosx-aarch64-server-release/images/jdk/bin"
+      "$OPENJDK_BUILD_ROOT/macosx-aarch64-server-release/jdk/bin"
     )
   fi
+  for c in "${candidates[@]}"; do
+    if [ -x "$c/jlink" ] && [ -f "$(cd "$c/.." && pwd)/lib/jvm.cfg" ]; then
+      echo "$c"
+      return 0
+    fi
+  done
   for c in "${candidates[@]}"; do
     if [ -x "$c/jlink" ]; then
       echo "$c"
@@ -49,15 +55,15 @@ detect_host_jdk_bin() {
 }
 
 HOST_JDK28="$(detect_host_jdk_bin)"
-HOST_JDK_PARENT="$(cd "$HOST_JDK28/.." && pwd)"
-if [ -d "$HOST_JDK_PARENT/modules" ]; then
-  HOST_JDK_EXPLODED="$HOST_JDK_PARENT"
-elif [ -d "$(cd "$HOST_JDK28/../../.." && pwd)/jdk/modules" ]; then
-  HOST_JDK_EXPLODED="$(cd "$HOST_JDK28/../../.." && pwd)/jdk"
+HOST_JDK_IMAGE="$(cd "$HOST_JDK28/.." && pwd)"
+if [ -d "$HOST_JDK_IMAGE/modules" ]; then
+  HOST_JDK_EXPLODED="$HOST_JDK_IMAGE"
+elif [ -d "$(cd "$HOST_JDK_IMAGE/../.." && pwd)/jdk/modules" ]; then
+  HOST_JDK_EXPLODED="$(cd "$HOST_JDK_IMAGE/../.." && pwd)/jdk"
 else
-  HOST_JDK_EXPLODED="$HOST_JDK_PARENT"
+  HOST_JDK_EXPLODED="$HOST_JDK_IMAGE"
 fi
-echo ">>> Using Host JDK bin: $HOST_JDK28 (exploded: $HOST_JDK_EXPLODED, slices: $SLICES)"
+echo ">>> Using Host JDK bin: $HOST_JDK28 (image: $HOST_JDK_IMAGE, exploded: $HOST_JDK_EXPLODED, slices: $SLICES)"
 
 echo ">>> [1/4] Building legado-core-all.jar via Gradle..."
 JAVA_HOME="$TOOLCHAIN_ROOT/jdk21/Contents/Home" \
@@ -124,20 +130,25 @@ build_jimage() {
   mkdir -p "$STAGE_CLEAN" "$STAGE_JMODS"
 
   for m in "${MODS[@]}"; do
-    local BASE_DIR="$BASE_BUILD/jdk/modules/$m"
-    if [ ! -d "$BASE_DIR" ]; then
-      if [ -d "$HOST_JDK_EXPLODED/modules/$m" ]; then
-        echo ">>> Module $m not in $BASE_BUILD/jdk/modules, using Host JDK bytecode from $HOST_JDK_EXPLODED/modules/$m"
-        BASE_DIR="$HOST_JDK_EXPLODED/modules/$m"
-      else
-        echo "ERROR: Missing JDK module directory: $BASE_BUILD/jdk/modules/$m (and $HOST_JDK_EXPLODED/modules/$m)" >&2
-        exit 1
-      fi
-    fi
     local CLEAN_MOD="$STAGE_CLEAN/$m"
     mkdir -p "$CLEAN_MOD"
-    # Copy base module without OpenJDK build stamp/metadata files (_the.*)
-    cp -RL "$BASE_DIR/." "$CLEAN_MOD/"
+    local BASE_DIR=""
+    if [ -d "$BASE_BUILD/jdk/modules/$m" ]; then
+      BASE_DIR="$BASE_BUILD/jdk/modules/$m"
+      # Copy base module without OpenJDK build stamp/metadata files (_the.*)
+      cp -RL "$BASE_DIR/." "$CLEAN_MOD/"
+    elif [ -d "$HOST_JDK_EXPLODED/modules/$m" ]; then
+      BASE_DIR="$HOST_JDK_EXPLODED/modules/$m"
+      echo ">>> Module $m not in $BASE_BUILD/jdk/modules, using Host JDK exploded bytecode from $BASE_DIR"
+      cp -RL "$BASE_DIR/." "$CLEAN_MOD/"
+    elif [ -f "$HOST_JDK_IMAGE/jmods/$m.jmod" ]; then
+      echo ">>> Module $m not in exploded dirs, extracting from $HOST_JDK_IMAGE/jmods/$m.jmod"
+      "$HOST_JDK28/jmod" extract --dir "$STAGE_CLEAN/extract-$m" "$HOST_JDK_IMAGE/jmods/$m.jmod"
+      cp -RL "$STAGE_CLEAN/extract-$m/classes/." "$CLEAN_MOD/"
+    else
+      echo "ERROR: Missing JDK module directory: $BASE_BUILD/jdk/modules/$m (and $HOST_JDK_EXPLODED/modules/$m, $HOST_JDK_IMAGE/jmods/$m.jmod)" >&2
+      exit 1
+    fi
     # Overlay architecture-specific classes (e.g. Architecture.class, PlatformProps.class) for device arm64
     if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ -d "$ARCH_OVERRIDE_BUILD/jdk/modules/$m" ] && [ "$ARCH_OVERRIDE_BUILD/jdk/modules/$m" != "$BASE_DIR" ]; then
       cp -RL "$ARCH_OVERRIDE_BUILD/jdk/modules/$m/." "$CLEAN_MOD/"
@@ -162,21 +173,21 @@ build_jimage() {
 
   mkdir -p "$OUT_CACHE/conf" "$OUT_CACHE/lib/security"
   local CONF_SRC="$BASE_BUILD/jdk/conf"
-  [ -d "$CONF_SRC" ] || CONF_SRC="$HOST_JDK_EXPLODED/conf"
+  [ -f "$CONF_SRC/security/java.security" ] || CONF_SRC="$HOST_JDK_IMAGE/conf"
   local SEC_SRC="$BASE_BUILD/jdk/lib/security"
-  [ -d "$SEC_SRC" ] || SEC_SRC="$HOST_JDK_EXPLODED/lib/security"
+  [ -f "$SEC_SRC/cacerts" ] || SEC_SRC="$HOST_JDK_IMAGE/lib/security"
   local TZDB_SRC="$BASE_BUILD/jdk/lib/tzdb.dat"
-  [ -f "$TZDB_SRC" ] || TZDB_SRC="$HOST_JDK_EXPLODED/lib/tzdb.dat"
-  if [ ! -d "$CONF_SRC" ] || [ ! -d "$SEC_SRC" ] || [ ! -f "$TZDB_SRC" ]; then
-    echo "ERROR: Missing required OpenJDK runtime assets under $BASE_BUILD/jdk (and $HOST_JDK_EXPLODED)" >&2
+  [ -f "$TZDB_SRC" ] || TZDB_SRC="$HOST_JDK_IMAGE/lib/tzdb.dat"
+  if [ ! -f "$CONF_SRC/security/java.security" ] || [ ! -f "$SEC_SRC/cacerts" ] || [ ! -f "$TZDB_SRC" ]; then
+    echo "ERROR: Missing required OpenJDK runtime assets under $BASE_BUILD/jdk (and $HOST_JDK_IMAGE)" >&2
     exit 1
   fi
   cp -RL "$CONF_SRC/"* "$OUT_CACHE/conf/"
-  if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ "$ARCH_OVERRIDE_BUILD" != "$BASE_BUILD" ] && [ -d "$ARCH_OVERRIDE_BUILD/jdk/conf" ]; then
+  if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ "$ARCH_OVERRIDE_BUILD" != "$BASE_BUILD" ] && [ -f "$ARCH_OVERRIDE_BUILD/jdk/conf/security/java.security" ]; then
     cp -RL "$ARCH_OVERRIDE_BUILD/jdk/conf/"* "$OUT_CACHE/conf/"
   fi
   cp -RL "$SEC_SRC/"* "$OUT_CACHE/lib/security/"
-  if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ "$ARCH_OVERRIDE_BUILD" != "$BASE_BUILD" ] && [ -d "$ARCH_OVERRIDE_BUILD/jdk/lib/security" ]; then
+  if [ -n "$ARCH_OVERRIDE_BUILD" ] && [ "$ARCH_OVERRIDE_BUILD" != "$BASE_BUILD" ] && [ -f "$ARCH_OVERRIDE_BUILD/jdk/lib/security/cacerts" ]; then
     cp -RL "$ARCH_OVERRIDE_BUILD/jdk/lib/security/"* "$OUT_CACHE/lib/security/"
   fi
   cp -L "$TZDB_SRC" "$OUT_CACHE/lib/"
@@ -184,8 +195,8 @@ build_jimage() {
     cp -L "$ARCH_OVERRIDE_BUILD/jdk/lib/jvm.cfg" "$OUT_CACHE/lib/"
   elif [ -f "$BASE_BUILD/jdk/lib/jvm.cfg" ]; then
     cp -L "$BASE_BUILD/jdk/lib/jvm.cfg" "$OUT_CACHE/lib/"
-  elif [ -f "$HOST_JDK_EXPLODED/lib/jvm.cfg" ]; then
-    cp -L "$HOST_JDK_EXPLODED/lib/jvm.cfg" "$OUT_CACHE/lib/"
+  elif [ -f "$HOST_JDK_IMAGE/lib/jvm.cfg" ]; then
+    cp -L "$HOST_JDK_IMAGE/lib/jvm.cfg" "$OUT_CACHE/lib/"
   fi
   if [ ! -f "$OUT_CACHE/lib/modules" ] || [ ! -f "$OUT_CACHE/lib/security/cacerts" ] || [ ! -f "$OUT_CACHE/lib/tzdb.dat" ]; then
     echo "ERROR: Incomplete jimage cache at $OUT_CACHE (missing modules/cacerts/tzdb.dat)" >&2
