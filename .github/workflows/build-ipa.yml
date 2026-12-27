@@ -35,6 +35,17 @@ on:
         options:
           - "device"
           - "all"
+      runner:
+        description: "GitHub 托管 Runner 镜像（默认 macos-26-intel，避开拥堵的 arm64 池且自带 Xcode 26.6）"
+        required: false
+        type: choice
+        default: "macos-26-intel"
+        options:
+          - "macos-26-intel"
+          - "macos-15-intel"
+          - "macos-15"
+          - "macos-26"
+          - "macos-latest"
   push:
     tags:
       - "v*"
@@ -52,7 +63,7 @@ env:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-26-intel' }}
     # 首次从零编 OpenJDK 很耗时，给足时间（GitHub 托管 runner 上限 360 分钟）
     timeout-minutes: 350
     steps:
